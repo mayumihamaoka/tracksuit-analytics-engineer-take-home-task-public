@@ -1,0 +1,248 @@
+version: 2
+
+models:
+  - name: dim_companies
+    description: >
+      Company dimension joining HubSpot CRM records to Subskribe accounts.
+      Matches on company_id = crmid directly, OR where crmid appears in
+      h.merged_object_ids (handling Subskribe accounts still referencing
+      an old HubSpot company_id that was later merged into a surviving
+      record). One row per company-account pair. A small number of
+      Subskribe accounts (2 in the source sample) have a crmid with no
+      resolution anywhere in HubSpot data and remain unmatched -- a
+      genuine data quality gap, not something this join can resolve.
+    columns:
+      - name: company_sk
+        description: Surrogate key derived from company_id and account_id.
+        tests:
+          - not_null
+          - unique
+      - name: company_id
+        description: Source HubSpot company identifier.
+        tests:
+          - not_null
+      - name: account_id
+        description: Source Subskribe account identifier.
+        tests:
+          - not_null
+      - name: company_name
+        description: Company display name from HubSpot.
+        tests:
+          - not_null
+      - name: size_grouped
+        description: Company size band used for report segmentation.
+        tests:
+          - not_null
+      - name: industry
+        description: Industry classification from HubSpot.
+        tests:
+          - not_null
+      - name: country
+        description: Country of the company.
+        tests:
+          - not_null
+      - name: created_at
+        description: Date the company was created in HubSpot.
+        tests:
+          - not_null
+      - name: billing_currency
+        description: Default billing currency from the Subskribe account.
+        tests:
+          - not_null
+
+  - name: dim_subscription_scd
+    description: >
+      SCD Type 2 dimension for subscriptions, tracking changes to
+      subscription_state only. Sourced from snap_subskribe_subscriptions
+      (a dbt snapshot), so version history is preserved going forward
+      even though the Subskribe source only exposes current state. Each
+      row represents one version of a subscription. valid_to = '9999-12-31'
+      indicates the current version. IMPORTANT: subscription_state is only
+      reliably point-in-time accurate from whenever dbt snapshot started
+      running regularly onward -- see the note on subscription_state below
+      before using this table to answer "was subscription X active in
+      month Y" for any historical month. For that use case, prefer
+      start_date / end_date / cancelled_date, which are fixed contract
+      facts safe to use for any historical month.
+    columns:
+      - name: subscription_sk
+        description: Surrogate key derived from subscription_id and valid_from.
+        tests:
+          - not_null
+          - unique
+      - name: subscription_id
+        description: Source Subskribe subscription identifier.
+        tests:
+          - not_null
+      - name: account_id
+        description: Foreign key to dim_companies.account_id.
+        tests:
+          - not_null
+      - name: subscription_state
+        description: >
+          Subscription state for this version (ACTIVE, EXPIRED, CANCELED).
+          LIMITATION: on the earliest captured version of any
+          subscription_id (i.e. before any real status change has been
+          observed by a snapshot run), this reflects whatever the state
+          happened to be at the time the snapshot first ran -- NOT
+          necessarily the state during earlier historical months. A
+          subscription that has since renewed or expired will show
+          EXPIRED here even for months when it was genuinely ACTIVE.
+          Do not filter on this column for historical "as of month X"
+          questions; use start_date/end_date/cancelled_date instead.
+          This column becomes reliably point-in-time accurate for any
+          subscription that has had a real status change captured by a
+          subsequent snapshot run.
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['ACTIVE', 'EXPIRED', 'CANCELED']
+      - name: start_date
+        description: >
+          Subscription contract start date. Fixed contract fact, safe to
+          use for "was this subscription active in month X" questions for
+          ANY historical month (unlike subscription_state -- see above).
+        tests:
+          - not_null
+      - name: end_date
+        description: >
+          Subscription contract end date. Fixed contract fact, safe to
+          use for historical point-in-time queries (see start_date).
+        tests:
+          - not_null
+      - name: cancelled_date
+        description: >
+          Date subscription was cancelled. Nullable. Fixed contract fact;
+          if set, the subscription should be treated as inactive from
+          this date even if end_date is later.
+      - name: renewed_from_subscription_id
+        description: >
+          Subscription ID this was renewed from. Nullable. Each renewal
+          creates a brand new subscription_id rather than reusing the
+          old one -- use account_id, not subscription_id, to track a
+          customer's full subscription history across renewals.
+      - name: creation_time
+        description: Timestamp the subscription was originally created.
+        tests:
+          - not_null
+      - name: valid_from
+        description: >
+          Timestamp from which this version of the row is effective. For
+          the earliest captured version of a subscription_id, this is set
+          to start_date (the contract's real start), not the snapshot's
+          first-run timestamp -- otherwise every subscription would
+          appear to have existed since the moment dbt snapshot first ran,
+          regardless of how old it actually is. For later versions
+          (genuine subscription_state changes detected by a snapshot
+          run), this is the actual change timestamp.
+        tests:
+          - not_null
+      - name: valid_to
+        description: >
+          Timestamp until which this version is effective.
+          Sentinel value 9999-12-31 means this is the current version.
+        tests:
+          - not_null
+      - name: is_current
+        description: True if this is the latest version of the subscription.
+        tests:
+          - not_null
+
+  - name: fct_invoices
+    description: >
+      Invoice fact table. Sourced from stg_subskribe_invoices, so one row
+      per version of an invoice, including VOIDED (i.e. a new row appears
+      when status changes, e.g. POSTED -> PAID, or POSTED -> VOIDED).
+      Joined to dim_subscription_scd using invoice_date within the
+      valid_from/valid_to window to capture subscription state at time
+      of invoicing. Revenue is split into recognised (PAID) and
+      expected (POSTED); VOIDED rows contribute null/zero to both,
+      so they net out automatically in downstream aggregations without
+      needing to be filtered.
+    columns:
+      - name: invoice_id
+        description: >
+          Subskribe invoice identifier. Not unique on its own in this table
+          since an invoice can appear once per status version
+          (e.g. once as POSTED, again as PAID or VOIDED).
+        tests:
+          - not_null
+      - name: subscription_sk
+        description: Foreign key to dim_subscription_scd.subscription_sk.
+        tests:
+          - not_null
+      - name: subscription_id
+        description: Source Subskribe subscription identifier.
+        tests:
+          - not_null
+      - name: account_id
+        description: Foreign key to dim_companies.account_id.
+        tests:
+          - not_null
+      - name: invoice_date
+        description: Date the invoice was raised.
+        tests:
+          - not_null
+      - name: invoice_month
+        description: Invoice date truncated to month. Used for monthly aggregations.
+        tests:
+          - not_null
+      - name: total
+        description: Invoice total in source currency, decimal(18,2).
+        tests:
+          - not_null
+      - name: total_nzd
+        description: Invoice total normalised to NZD, decimal(18,2).
+        tests:
+          - not_null
+      - name: currency
+        description: Source currency of the invoice.
+        tests:
+          - not_null
+      - name: status
+        description: Invoice status (PAID, POSTED, or VOIDED).
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['PAID', 'POSTED', 'VOIDED']
+      - name: accrual_month
+        description: >
+          Same as invoice_month. The period the invoice covers, regardless
+          of when (or whether) it was actually paid. Use this for billed
+          / accrual-basis reporting.
+        tests:
+          - not_null
+      - name: recognised_month
+        description: >
+          The month the invoice's status actually became PAID, derived
+          from dbt_valid_from of the PAID version. Null until the invoice
+          is paid. Use this (not invoice_month/accrual_month) for
+          cash-basis revenue reporting, so revenue is attributed to the
+          month cash actually landed rather than being retroactively
+          backdated to the month the invoice was raised.
+      - name: revenue_recognised
+        description: >
+          total_nzd where status = PAID, else null. Cash-basis amount —
+          pair with recognised_month, not accrual_month, when aggregating
+          by period.
+      - name: revenue_expected
+        description: >
+          total_nzd where status = POSTED, else null. Accrual-basis amount
+          still outstanding — pair with accrual_month when aggregating.
+      - name: is_revenue_recognised
+        description: True if the invoice has been paid.
+        tests:
+          - not_null
+      - name: is_revenue_expected
+        description: True if the invoice is posted but not yet paid.
+        tests:
+          - not_null
+      - name: dbt_valid_from
+        description: Snapshot-managed timestamp this invoice version became effective.
+        tests:
+          - not_null
+      - name: dbt_valid_to
+        description: >
+          Snapshot-managed timestamp this invoice version was superseded.
+          Null if this is the current (latest known) version of the invoice.
+          Filter on dbt_valid_to is null to get one row per invoice.
