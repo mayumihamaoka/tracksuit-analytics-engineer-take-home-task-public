@@ -1,0 +1,67 @@
+version: 2
+
+models:
+  - name: rpt_gross_revenue_monthly
+    description: >
+      Monthly Gross Revenue Retention (GRR) report by customer size
+      segment, scoped to the most recent 12 months of activity in the
+      dataset. gross_revenue is cash-basis, keyed by recognised_month (the
+      month payment actually landed). expected_revenue is accrual-basis,
+      keyed by accrual_month (the month billed). These can differ for an
+      invoice that is billed in one month and paid in a later month —
+      gross_revenue for the billed month will NOT include it; it appears
+      in gross_revenue for the month it was actually paid instead. GRR is
+      computed per size segment, comparing month M's recognised revenue
+      from a cohort (segmented by the company's CURRENT size_grouped) 
+      against that same cohort's recognised revenue at M-12.
+    columns:
+      - name: month
+        description: First day of the reporting month.
+        tests:
+          - not_null
+      - name: size_grouped
+        description: >
+          Company size band from dim_companies, reflecting the company's
+          CURRENT segment (not a historical segment as of M-12). GRR
+          compares this segment's revenue now against the same accounts'
+          revenue 12 months ago, attributing both to today's segment.
+        tests:
+          - not_null
+      - name: total_companies
+        description: >
+          Count of distinct companies with either a payment recognised or
+          an invoice billed in the month (whichever count is larger).
+        tests:
+          - not_null
+      - name: total_invoiced_subscriptions
+        description: >
+          Count of distinct subscriptions with either a payment recognised
+          or an invoice billed in the month (whichever count is larger).
+        tests:
+          - not_null
+      - name: total_active_subscriptions
+        description: >
+          Count of distinct subscriptions in ACTIVE state during the month,
+          derived from dim_subscription_scd.
+        tests:
+          - not_null
+      - name: gross_revenue
+        description: >
+          Cash-basis revenue: sum of revenue_recognised keyed by
+          recognised_month. Reflects when payment actually landed, not
+          when the invoice was raised.
+      - name: expected_revenue
+        description: >
+          Accrual-basis revenue still outstanding: sum of revenue_expected
+          keyed by accrual_month (the billed period).
+      - name: gross_revenue_retention_pct
+        description: >
+          Cash-basis GRR, computed per size segment: revenue recognised
+          at month M from the cohort of accounts (in this size segment)
+          who had revenue recognised at month M-12, divided by that
+          cohort's revenue at M-12. Expressed as a percentage.
+          A customer who pays late will show as a gap/decline in this
+          metric for the month they were expected to pay, which is the
+          intended signal -- late payment is a retention risk indicator.
+          Null for months where no prior year cohort exists for that
+          segment.

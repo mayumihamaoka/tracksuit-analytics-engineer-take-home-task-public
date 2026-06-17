@@ -18,4 +18,15 @@ clean-targets:
 # How you organise, layer, name, and materialise your models is up to you.
 models:
   tracksuit_take_home:
-    +materialized: view
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
+      dim_subscription_scd:
+        +materialized: view
+    rpt:
+      +materialized: table
+
+snapshots:
+  tracksuit_take_home:
+    +target_schema: snapshots
